@@ -141,7 +141,7 @@ private fun SonicAppRoot(
     val compat by mainVm.deviceCompat.collectAsStateWithLifecycle()
     val ghState by mainVm.githubState.collectAsStateWithLifecycle()
     val localApks by mainVm.localApks.collectAsStateWithLifecycle()
-    val pipelineSteps by mainVm.pipelineSteps.collectAsStateWithLifecycle()
+    val autoBuildState by mainVm.autoBuildState.collectAsStateWithLifecycle()
 
     val aiStream by mainVm.aiStreamingText.collectAsStateWithLifecycle()
     val aiModel by mainVm.aiActiveModel.collectAsStateWithLifecycle()
@@ -339,18 +339,25 @@ private fun SonicAppRoot(
                                         project = selectedProject,
                                         selectedProfile = selectedProfile,
                                         selectedBuildType = selectedBuildType,
-                                        isGitHubConnected = ghState.session.isConnected,
-                                        requireUploadApproval = requireApproval,
-                                        maxRetries = maxRetries,
-                                        pipelineSteps = pipelineSteps,
+                                        ghSession = ghState.session,
+                                        ghError = ghState.errorMessage,
+                                        ghLoading = ghState.isLoading,
+                                        autoBuildState = autoBuildState,
                                         onProfileChange = mainVm::setSelectedProfile,
                                         onBuildTypeChange = mainVm::setSelectedBuildType,
-                                        onStartCloudBuild = mainVm::triggerCloudBuild,
+                                        onTogglePublicRepo = mainVm::setAutoBuildPublicRepo,
+                                        onConnectGitHub = mainVm::connectGitHub,
+                                        onUploadZipAndBuild = mainVm::importZipAndAutoBuild,
+                                        onStartAutoBuild = mainVm::runAutomaticBuildPipeline,
+                                        onCancelAutoBuild = mainVm::cancelAutoBuild,
+                                        onAskAiToFix = { prompt ->
+                                            mainVm.sendAiPrompt(prompt)
+                                            navigateTo(Routes.ASSISTANT)
+                                        },
                                         onOpenGitHub = { navigateTo(Routes.GITHUB_INSPECTOR) },
-                                        onOpenWorkflowGen = { navigateTo(Routes.WORKFLOW_GENERATOR) },
                                         onOpenHistory = { navigateTo(Routes.BUILD_HISTORY) },
                                         onOpenApks = { navigateTo(Routes.APK_MANAGER) },
-                                        onOpenImport = { navigateTo(Routes.IMPORT_PROJECT) }
+                                        onNotify = mainVm::notify
                                     )
                                 }
                                 composable(Routes.AUTO_FIX) {

@@ -56,14 +56,20 @@ class GitHubRepository(
     ): Result<GitHubUser> = withContext(Dispatchers.IO) {
         try {
             val cleaned = token.trim()
-            if (cleaned.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Token cannot be empty."))
+                .removePrefix("Bearer ")
+                .removePrefix("bearer ")
+                .removePrefix("token ")
+                .replace("\n", "")
+                .replace("\r", "")
+                .trim()
+            if (cleaned.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Token cannot be empty. Paste your GitHub Personal Access Token."))
 
             val req = buildRequest("$baseUrl/user", tokenOverride = cleaned).get().build()
             client.newCall(req).execute().use { res ->
                 val body = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
-                    val msg = parseErrorMessage(body, res.code)
-                    return@withContext Result.failure(IllegalStateException("GitHub auth failed (${res.code}): $msg"))
+                    val msg = friendlyError(res.code, parseErrorMessage(body, res.code))
+                    return@withContext Result.failure(IllegalStateException(msg))
                 }
                 val json = JSONObject(body)
                 val login = json.optString("login")
@@ -89,9 +95,196 @@ class GitHubRepository(
                     )
                 )
             }
+        } catch (e: java.net.UnknownHostException) {
+            Result.failure(IllegalStateException("No internet connection. Check Wi-Fi/mobile data, or export the Build-Ready ZIP offline."))
+        } catch (e: java.net.SocketTimeoutException) {
+            Result.failure(IllegalStateException("GitHub timed out. Please retry in a few seconds."))
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(IllegalStateException(e.message ?: "Unable to connect to GitHub."))
         }
+    }
+
+    suspend fun createRepository(
+        repoName: String,
+        isPrivate: Boolean,
+        description: String = "Created by Sonic AI APK Builder for automated cloud APK builds"
+    ): Result<GitHubRepo> = withContext(Dispatchers.IO) {
+        try {
+            val safeName = repoName.replace(Regex("""[^A-Za-z0-9._-]"""), "-").trim('-', '.').ifBlank { "sonic-android-build" }.take(90)
+            val payload = JSONObject().apply {
+                put("name", safeName)
+                put("description", description)
+                put("private", isPrivate)
+                put("auto_init", true) // Ensures default branch exists for Git Trees API
+            }
+            val req = buildRequest("$baseUrl/user/repos")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+                }
+                val o = JSONObject(body)
+                Result.success(
+                    GitHubRepo(
+                        id = o.optLong("id"),
+                        name = o.optString("name"),
+                        fullName = o.optString("full_name"),
+                        owner = o.optJSONObject("owner")?.optString("login").orEmpty(),
+                        isPrivate = o.optBoolean("private", isPrivate),
+                        defaultBranch = o.optString("default_branch", "main"),
+                        language = "Kotlin",
+                        description = description,
+                        updatedAt = o.optString("updated_at", "")
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("Could not create repo: ${e.message}"))
+        }
+    }
+
+    /**
+     * Uploads an entire local Android project directory + workflow YAML in ONE atomic Git commit
+     * via the GitHub Git Data API (blobs -> tree -> commit -> ref update).
+     */
+    suspend fun uploadProjectAsAtomicCommit(
+        owner: String,
+        repo: String,
+        branch: String,
+        projectRoot: File,
+        workflowPath: String,
+        workflowYaml: String,
+        commitMessage: String,
+        onFileProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            // 1. Resolve current branch HEAD commit & base tree
+            val refReq = buildRequest("$baseUrl/repos/$owner/$repo/git/ref/heads/$branch").get().build()
+            val headCommitSha = client.newCall(refReq).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+                }
+                JSONObject(body).getJSONObject("object").getString("sha")
+            }
+
+            // 2. Gather project files safely (skip build caches & huge blobs)
+            val skipDirs = setOf(".git", "build", ".gradle", ".idea", "node_modules")
+            val files = projectRoot.walkTopDown()
+                .onEnter { it.name !in skipDirs }
+                .filter { it.isFile && it.length() < 8_000_000L } // 8 MB per file limit
+                .take(400)
+                .toList()
+
+            val treeEntries = JSONArray()
+            val total = files.size + 1
+            var uploaded = 0
+
+            for (file in files) {
+                val relPath = file.absolutePath.removePrefix(projectRoot.absolutePath).trimStart('/').replace('\\', '/')
+                if (relPath == workflowPath.trimStart('/')) continue // Replaced by generated workflow below
+                val blobSha = createBlob(owner, repo, file.readBytes())
+                    .getOrElse { return@withContext Result.failure(it) }
+                treeEntries.put(JSONObject().apply {
+                    put("path", relPath)
+                    put("mode", if (relPath == "gradlew") "100755" else "100644")
+                    put("type", "blob")
+                    put("sha", blobSha)
+                })
+                uploaded++
+                onFileProgress(uploaded, total)
+            }
+
+            // Add generated workflow YAML with 100644 mode
+            val wfBlobSha = createBlob(owner, repo, workflowYaml.toByteArray(Charsets.UTF_8))
+                .getOrElse { return@withContext Result.failure(it) }
+            treeEntries.put(JSONObject().apply {
+                put("path", workflowPath.trimStart('/'))
+                put("mode", "100644")
+                put("type", "blob")
+                put("sha", wfBlobSha)
+            })
+            onFileProgress(total, total)
+
+            // 3. Create Git tree
+            val treePayload = JSONObject().apply {
+                put("tree", treeEntries)
+            }
+            val treeReq = buildRequest("$baseUrl/repos/$owner/$repo/git/trees")
+                .post(treePayload.toString().toRequestBody(jsonMedia))
+                .build()
+            val newTreeSha = client.newCall(treeReq).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+                }
+                JSONObject(body).getString("sha")
+            }
+
+            // 4. Create commit pointing to the new tree
+            val commitPayload = JSONObject().apply {
+                put("message", commitMessage)
+                put("tree", newTreeSha)
+                put("parents", JSONArray().put(headCommitSha))
+            }
+            val commitReq = buildRequest("$baseUrl/repos/$owner/$repo/git/commits")
+                .post(commitPayload.toString().toRequestBody(jsonMedia))
+                .build()
+            val newCommitSha = client.newCall(commitReq).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+                }
+                JSONObject(body).getString("sha")
+            }
+
+            // 5. Fast-forward branch ref
+            val updateRefPayload = JSONObject().apply {
+                put("sha", newCommitSha)
+                put("force", false)
+            }
+            val updateRefReq = buildRequest("$baseUrl/repos/$owner/$repo/git/refs/heads/$branch")
+                .patch(updateRefPayload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(updateRefReq).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+                }
+            }
+
+            Result.success(newCommitSha)
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("Upload failed: ${e.message}"))
+        }
+    }
+
+    private fun createBlob(owner: String, repo: String, bytes: ByteArray): Result<String> {
+        val payload = JSONObject().apply {
+            put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            put("encoding", "base64")
+        }
+        val req = buildRequest("$baseUrl/repos/$owner/$repo/git/blobs")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        return client.newCall(req).execute().use { res ->
+            val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                Result.failure(IllegalStateException(friendlyError(res.code, parseErrorMessage(body, res.code))))
+            } else {
+                Result.success(JSONObject(body).getString("sha"))
+            }
+        }
+    }
+
+    private fun friendlyError(code: Int, raw: String): String = when (code) {
+        401 -> "Invalid or expired GitHub token (401). Generate a fresh token with 'repo' + 'workflow' scopes."
+        403 -> "Permission denied (403): $raw. Ensure your token has Contents (Read/Write), Actions (Read/Write), and Workflows (Read/Write) permissions."
+        404 -> "Not found (404): $raw. Check token repository access or branch name."
+        422 -> "GitHub rejected the request (422): $raw."
+        else -> "GitHub error ($code): $raw"
     }
 
     suspend fun refreshSession(): Result<GitHubUser> = withContext(Dispatchers.IO) {
